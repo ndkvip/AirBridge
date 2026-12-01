@@ -184,6 +184,8 @@ final class AirBridgeMacClient: ObservableObject {
     private var sseTask: Task<Void, Never>?
     private var isSseActive: Bool = false
     private var sseConnectedTarget: String = ""
+    private var pendingMacText: String?
+    private var pendingMacImagePng: Data?
     private var appNapActivity: NSObjectProtocol?
     private var lastMacPasteboardCount: Int = NSPasteboard.general.changeCount
     private var lastSyncedText: String = ""
@@ -347,6 +349,9 @@ final class AirBridgeMacClient: ObservableObject {
         pinnedCertSha256 = payload.certSha256
         authToken = payload.token
         pin = payload.pin
+        if payload.deviceId.hasPrefix("gb-"), !payload.pin.isEmpty {
+            gboardPairingCode = payload.pin
+        }
         isTlsEncrypted = (payload.tlsPort > 0 && !payload.certSha256.isEmpty)
         needsPinPrompt = false
         errorMessage = nil
@@ -538,7 +543,7 @@ final class AirBridgeMacClient: ObservableObject {
             sseConnectedTarget = ""
             return
         }
-        let target = "\(gboardBaseURLString)|\(gboardPairingCode)"
+        let target = "\(gboardBaseURLString)|\(effectiveGboardPairingCode)"
         if sseTask != nil && sseConnectedTarget == target {
             return
         }
@@ -549,6 +554,26 @@ final class AirBridgeMacClient: ObservableObject {
         }
     }
 
+    private var effectiveGboardPairingCode: String {
+        if !gboardPairingCode.isEmpty { return gboardPairingCode }
+        if !authToken.isEmpty { return authToken }
+        return pin
+    }
+
+    private func flushPendingMacClipboard() async {
+        if let png = pendingMacImagePng {
+            pendingMacImagePng = nil
+            if !(await pushClipboardImageToPhone(png)) {
+                pendingMacImagePng = png
+            }
+        } else if let text = pendingMacText {
+            pendingMacText = nil
+            if !(await pushClipboardToPhone(text)) {
+                pendingMacText = text
+            }
+        }
+    }
+
     private func runGboardSseLoop() async {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 120
@@ -556,7 +581,7 @@ final class AirBridgeMacClient: ObservableObject {
         let sseSession = URLSession(configuration: cfg)
         defer { sseSession.invalidateAndCancel() }
 
-        var backoffSeconds: UInt64 = 5
+        var backoffSeconds: UInt64 = 2
         while !Task.isCancelled {
             guard gboardSyncEnabled, !host.isEmpty,
                   let url = URL(string: "\(gboardBaseURLString)/events?clientId=airbridge-mac") else {
@@ -568,8 +593,9 @@ final class AirBridgeMacClient: ObservableObject {
             var req = URLRequest(url: url)
             req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
             req.setValue("\(macReceiver.port)", forHTTPHeaderField: "X-AirBridge-Mac-Port")
-            if !gboardPairingCode.isEmpty {
-                req.setValue(gboardPairingCode, forHTTPHeaderField: "X-Pairing-Code")
+            let code = effectiveGboardPairingCode
+            if !code.isEmpty {
+                req.setValue(code, forHTTPHeaderField: "X-Pairing-Code")
             }
 
             do {
@@ -578,13 +604,14 @@ final class AirBridgeMacClient: ObservableObject {
                     isSseActive = false
                     isGboardConnected = false
                     try? await Task.sleep(nanoseconds: backoffSeconds * 1_000_000_000)
-                    backoffSeconds = min(backoffSeconds * 2, 30)
+                    backoffSeconds = min(backoffSeconds * 2, 15)
                     continue
                 }
 
                 isSseActive = true
                 isGboardConnected = true
-                backoffSeconds = 5
+                backoffSeconds = 2
+                await flushPendingMacClipboard()
 
                 var currentEvent = ""
                 for try await line in bytes.lines {
@@ -638,8 +665,9 @@ final class AirBridgeMacClient: ObservableObject {
         guard let imgUrl = URL(string: "\(gboardBaseURLString)/clipboard/image") else { return }
         var imgReq = URLRequest(url: imgUrl)
         imgReq.timeoutInterval = 8
-        if !gboardPairingCode.isEmpty {
-            imgReq.setValue(gboardPairingCode, forHTTPHeaderField: "X-Pairing-Code")
+        let code = effectiveGboardPairingCode
+        if !code.isEmpty {
+            imgReq.setValue(code, forHTTPHeaderField: "X-Pairing-Code")
         }
         if let (imgData, imgResp) = try? await apiSession.data(for: imgReq),
            let httpImg = imgResp as? HTTPURLResponse,
@@ -1001,8 +1029,9 @@ final class AirBridgeMacClient: ObservableObject {
         req.httpMethod = "POST"
         req.timeoutInterval = 3
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if !gboardPairingCode.isEmpty {
-            req.setValue(gboardPairingCode, forHTTPHeaderField: "X-Pairing-Code")
+        let code = effectiveGboardPairingCode
+        if !code.isEmpty {
+            req.setValue(code, forHTTPHeaderField: "X-Pairing-Code")
         }
         let body: [String: Any] = ["text": text, "clientId": "airbridge-mac"]
         guard let payload = try? JSONSerialization.data(withJSONObject: body) else { return false }
@@ -1049,8 +1078,9 @@ final class AirBridgeMacClient: ObservableObject {
         req.httpMethod = "POST"
         req.timeoutInterval = 10
         req.setValue("image/png", forHTTPHeaderField: "Content-Type")
-        if !gboardPairingCode.isEmpty {
-            req.setValue(gboardPairingCode, forHTTPHeaderField: "X-Pairing-Code")
+        let code = effectiveGboardPairingCode
+        if !code.isEmpty {
+            req.setValue(code, forHTTPHeaderField: "X-Pairing-Code")
         }
         do {
             let (_, resp) = try await apiSession.upload(for: req, from: pngData)
@@ -1141,10 +1171,14 @@ final class AirBridgeMacClient: ObservableObject {
                 // 1. Check for copied image / screenshot first (PNG or TIFF)
                 if let pngData = extractPasteboardPngData() {
                     isPushingClipboard = true
+                    lastMacPasteboardCount = currentCount
                     let ok = await pushClipboardImageToPhone(pngData)
                     isPushingClipboard = false
-                    if ok {
-                        lastMacPasteboardCount = currentCount
+                    if !ok {
+                        pendingMacImagePng = pngData
+                        pendingMacText = nil
+                    } else {
+                        pendingMacImagePng = nil
                     }
                     return
                 }
@@ -1155,10 +1189,14 @@ final class AirBridgeMacClient: ObservableObject {
                         lastMacPasteboardCount = currentCount
                     } else {
                         isPushingClipboard = true
+                        lastMacPasteboardCount = currentCount
                         let ok = await pushClipboardToPhone(trimmed)
                         isPushingClipboard = false
-                        if ok {
-                            lastMacPasteboardCount = currentCount
+                        if !ok {
+                            pendingMacText = trimmed
+                            pendingMacImagePng = nil
+                        } else {
+                            pendingMacText = nil
                         }
                         return
                     }
