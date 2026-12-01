@@ -181,6 +181,9 @@ final class AirBridgeMacClient: ObservableObject {
 
     private var pollTimer: Timer?
     private var clipTimer: Timer?
+    private var sseTask: Task<Void, Never>?
+    private var isSseActive: Bool = false
+    private var sseConnectedTarget: String = ""
     private var appNapActivity: NSObjectProtocol?
     private var lastMacPasteboardCount: Int = NSPasteboard.general.changeCount
     private var lastSyncedText: String = ""
@@ -504,23 +507,156 @@ final class AirBridgeMacClient: ObservableObject {
 
     private func startPolling() {
         pollTimer?.invalidate()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        // Ultra-low-battery: poll status only every 30s (clipboard is pushed via SSE /events!)
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let cutoff = Date().addingTimeInterval(-15)
+                let cutoff = Date().addingTimeInterval(-60)
                 self.discoveredPhones.removeAll { $0.lastSeen < cutoff }
                 if self.isConnected {
                     await self.refreshStatus(silent: true)
+                    self.ensureGboardSseRunning()
                 }
             }
         }
 
         clipTimer?.invalidate()
+        // Local-only pasteboard check (0 network requests unless user actually presses ⌘C on Mac!)
         clipTimer = Timer.scheduledTimer(withTimeInterval: 0.7, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, (self.isConnected || (self.gboardSyncEnabled && !self.host.isEmpty)) else { return }
                 await self.syncClipboardTick()
             }
+        }
+    }
+
+    private func ensureGboardSseRunning() {
+        guard gboardSyncEnabled, !host.isEmpty else {
+            sseTask?.cancel()
+            sseTask = nil
+            isSseActive = false
+            sseConnectedTarget = ""
+            return
+        }
+        let target = "\(gboardBaseURLString)|\(gboardPairingCode)"
+        if sseTask != nil && sseConnectedTarget == target {
+            return
+        }
+        sseTask?.cancel()
+        sseConnectedTarget = target
+        sseTask = Task { [weak self] in
+            await self?.runGboardSseLoop()
+        }
+    }
+
+    private func runGboardSseLoop() async {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 120
+        cfg.timeoutIntervalForResource = 0
+        let sseSession = URLSession(configuration: cfg)
+        defer { sseSession.invalidateAndCancel() }
+
+        var backoffSeconds: UInt64 = 5
+        while !Task.isCancelled {
+            guard gboardSyncEnabled, !host.isEmpty,
+                  let url = URL(string: "\(gboardBaseURLString)/events?clientId=airbridge-mac") else {
+                isSseActive = false
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                continue
+            }
+
+            var req = URLRequest(url: url)
+            req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+            req.setValue("\(macReceiver.port)", forHTTPHeaderField: "X-AirBridge-Mac-Port")
+            if !gboardPairingCode.isEmpty {
+                req.setValue(gboardPairingCode, forHTTPHeaderField: "X-Pairing-Code")
+            }
+
+            do {
+                let (bytes, resp) = try await sseSession.bytes(for: req)
+                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    isSseActive = false
+                    isGboardConnected = false
+                    try? await Task.sleep(nanoseconds: backoffSeconds * 1_000_000_000)
+                    backoffSeconds = min(backoffSeconds * 2, 30)
+                    continue
+                }
+
+                isSseActive = true
+                isGboardConnected = true
+                backoffSeconds = 5
+
+                var currentEvent = ""
+                for try await line in bytes.lines {
+                    if Task.isCancelled { break }
+                    if line.hasPrefix("event:") {
+                        currentEvent = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
+                    } else if line.hasPrefix("data:") {
+                        let jsonStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                        await handleGboardSseEvent(event: currentEvent, data: jsonStr)
+                    } else if line.isEmpty {
+                        currentEvent = ""
+                    }
+                }
+            } catch {
+                // Stream closed or phone unreachable — back off quietly
+            }
+            isSseActive = false
+            if !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: backoffSeconds * 1_000_000_000)
+                backoffSeconds = min(backoffSeconds * 2, 30)
+            }
+        }
+    }
+
+    private func handleGboardSseEvent(event: String, data: String) async {
+        guard autoSyncClipboard, let raw = data.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
+            return
+        }
+        if event == "clipboard" {
+            let source = (obj["source"] as? String) ?? ""
+            let text = (obj["text"] as? String) ?? ""
+            let updatedAtMs = (obj["updatedAtMs"] as? Int64) ?? Int64((obj["updatedAtMs"] as? Int) ?? 0)
+            guard source == "phone", !text.isEmpty, text != lastSyncedText else { return }
+            if updatedAtMs > 0 && updatedAtMs <= lastGboardUpdatedAtMs { return }
+            lastGboardUpdatedAtMs = max(lastGboardUpdatedAtMs, updatedAtMs)
+            lastSyncedText = text
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+            lastMacPasteboardCount = NSPasteboard.general.changeCount
+            statusMessage = "Đã nhận Clipboard tự động từ Gboard"
+        } else if event == "image" {
+            let imgTs = (obj["updatedAtMs"] as? Int64) ?? Int64((obj["updatedAtMs"] as? Int) ?? 0)
+            if imgTs > 0 && imgTs <= lastGboardImageUpdatedAtMs { return }
+            lastGboardImageUpdatedAtMs = max(lastGboardImageUpdatedAtMs, imgTs)
+            await fetchLatestGboardImage()
+        }
+    }
+
+    private func fetchLatestGboardImage() async {
+        guard let imgUrl = URL(string: "\(gboardBaseURLString)/clipboard/image") else { return }
+        var imgReq = URLRequest(url: imgUrl)
+        imgReq.timeoutInterval = 8
+        if !gboardPairingCode.isEmpty {
+            imgReq.setValue(gboardPairingCode, forHTTPHeaderField: "X-Pairing-Code")
+        }
+        if let (imgData, imgResp) = try? await apiSession.data(for: imgReq),
+           let httpImg = imgResp as? HTTPURLResponse,
+           (200...299).contains(httpImg.statusCode),
+           let nsImage = NSImage(data: imgData) {
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            if let tiff = nsImage.tiffRepresentation,
+               let rep = NSBitmapImageRep(data: tiff),
+               let png = rep.representation(using: .png, properties: [:]) {
+                pb.setData(png, forType: .png)
+                pb.setData(tiff, forType: .tiff)
+            } else {
+                pb.writeObjects([nsImage])
+            }
+            lastMacPasteboardCount = pb.changeCount
+            statusMessage = "Đã nhận ảnh tự động từ Gboard (bấm ⌘V để dán)"
         }
     }
 
@@ -535,8 +671,8 @@ final class AirBridgeMacClient: ObservableObject {
         }
         await refreshStatus(silent: false)
         if isConnected {
+            ensureGboardSseRunning()
             await loadFiles(path: currentPath)
-            await loadClipboard()
         }
     }
 
@@ -1031,8 +1167,8 @@ final class AirBridgeMacClient: ObservableObject {
                 }
             }
         }
-        await pollGboardClipboard()
-        await loadClipboard()
+        // Ultra-low-battery: NO periodic HTTP polling here!
+        // Phone -> Mac clipboard & screenshots arrive instantly via SSE /events push.
     }
 
     private func request(path: String, method: String = "GET", body: Data? = nil) async throws -> Data {
