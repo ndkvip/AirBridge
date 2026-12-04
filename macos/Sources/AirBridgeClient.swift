@@ -276,11 +276,11 @@ final class AirBridgeMacClient: ObservableObject {
         req.setValue("\(macReceiver.port)", forHTTPHeaderField: "X-AirBridge-Mac-Port")
         if !authToken.isEmpty {
             req.setValue(authToken, forHTTPHeaderField: "X-AirBridge-Token")
-        } else if !gboardPairingCode.isEmpty {
-            req.setValue(gboardPairingCode, forHTTPHeaderField: "X-Pairing-Code")
-            req.setValue(gboardPairingCode, forHTTPHeaderField: "X-AirBridge-Pin")
-        } else if !pin.isEmpty {
-            req.setValue(pin, forHTTPHeaderField: "X-AirBridge-Pin")
+        }
+        let code = effectiveGboardPairingCode
+        if !code.isEmpty {
+            req.setValue(code, forHTTPHeaderField: "X-Pairing-Code")
+            req.setValue(code, forHTTPHeaderField: "X-AirBridge-Pin")
         }
     }
 
