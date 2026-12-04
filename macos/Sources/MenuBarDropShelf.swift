@@ -217,7 +217,7 @@ final class MenuBarDropShelfController {
         state.isTargeted = false
         state.finishedMessage = nil
 
-        if !client.isConnected {
+        if !client.isConnected && !client.isBluetoothConnected {
             state.finishedMessage = "Chưa kết nối điện thoại"
             scheduleAutoHide(after: 2.0)
             return
@@ -355,7 +355,7 @@ private struct MenuBarDropShelfView: View {
             return msg.contains("Chưa") ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"
         }
         if state.isTargeted { return "arrow.down.circle.fill" }
-        return client.isConnected ? "iphone.and.arrow.forward" : "iphone.slash"
+        return (client.isConnected || client.isBluetoothConnected) ? "iphone.and.arrow.forward" : "iphone.slash"
     }
 
     private var iconBackgroundColor: Color {
@@ -380,12 +380,17 @@ private struct MenuBarDropShelfView: View {
             let n = max(1, state.hoveredFileCount)
             return "Thả ngay để gửi (\(n) tệp)"
         }
-        return client.isConnected ? "Thả tệp gửi sang \(client.deviceName)" : "AirBridge chưa kết nối"
+        return (client.isConnected || client.isBluetoothConnected)
+            ? "Thả tệp gửi sang \(client.deviceName)"
+            : "AirBridge chưa kết nối"
     }
 
     private var subtitleText: String {
         if state.finishedMessage != nil { return "Lưu trong Download/AirBridge" }
-        if !client.isConnected { return "Mở AirBridge trên điện thoại để nhận" }
+        if !client.isConnected && !client.isBluetoothConnected { return "Bật Web Clipboard hoặc Bluetooth trên điện thoại" }
+        if !client.isConnected && client.isBluetoothConnected {
+            return state.isTargeted ? "Sẽ gửi qua Bluetooth -> Download/AirBridge" : "Đang kết nối qua Bluetooth"
+        }
         return state.isTargeted ? "Sẽ lưu vào Download/AirBridge" : "Kéo thả vào đây để chuyển nhanh"
     }
 }

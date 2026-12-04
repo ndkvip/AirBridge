@@ -16,8 +16,17 @@ struct AirBridgeMacApp: App {
     var body: some Scene {
         MenuBarExtra {
             VStack(alignment: .leading, spacing: 6) {
-                Text(client.isConnected ? "🟢 Đã kết nối: \(client.deviceName)" : "🟠 \(client.statusMessage)")
+                Text(client.isConnected
+                     ? "🟢 Wi-Fi/LAN: \(client.deviceName)"
+                     : (client.isBluetoothConnected
+                        ? "🔵 Bluetooth: \(client.bluetoothDeviceName)"
+                        : "🟠 \(client.statusMessage)"))
                     .font(.caption.bold())
+                if !client.isConnected && !client.isBluetoothConnected {
+                    Button("Kết nối qua Bluetooth ngay") {
+                        client.bluetoothBridge.connectToPairedAndroid(preferredName: client.deviceName)
+                    }
+                }
                 if client.gboardSyncEnabled {
                     Text(client.isGboardConnected ? "⌨️ Gboard Web Clipboard: Đang đồng bộ tự động" : "⌨️ Gboard Web Clipboard: Chưa bật trên điện thoại")
                         .font(.caption2)

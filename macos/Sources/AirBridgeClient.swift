@@ -158,6 +158,8 @@ final class AirBridgeMacClient: ObservableObject {
     @Published var isGboardConnected: Bool = false
 
     @Published var isConnected: Bool = false
+    @Published var isBluetoothConnected: Bool = false
+    @Published var bluetoothDeviceName: String = ""
     @Published var deviceName: String = "Đang tìm điện thoại..."
     @Published var modelName: String = ""
     @Published var isScreenStreaming: Bool = false
@@ -178,6 +180,7 @@ final class AirBridgeMacClient: ObservableObject {
     @Published var lastReceivedSummary: String = ""
 
     let macReceiver = MacFileReceiver()
+    let bluetoothBridge = BluetoothBridgeManager()
 
     private var pollTimer: Timer?
     private var clipTimer: Timer?
@@ -232,6 +235,7 @@ final class AirBridgeMacClient: ObservableObject {
         )
         startUdpDiscoveryListener()
         startMacReceiver()
+        setupBluetoothBridge()
         startPolling()
         if !host.isEmpty && !pin.isEmpty {
             Task { await connect() }
@@ -510,6 +514,120 @@ final class AirBridgeMacClient: ObservableObject {
         }
     }
 
+    private func setupBluetoothBridge() {
+        bluetoothBridge.onConnectionChanged = { [weak self] connected, name in
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                self.isBluetoothConnected = connected
+                self.bluetoothDeviceName = name
+                if connected && !self.isConnected {
+                    self.deviceName = name.isEmpty ? "Android (Bluetooth)" : name
+                    self.statusMessage = "🔵 Đang kết nối qua Bluetooth: \(self.deviceName)"
+                    await self.flushPendingMacClipboard()
+                } else if !connected && !self.isConnected {
+                    self.statusMessage = "Đang quét Wi-Fi / Hotspot / Bluetooth..."
+                }
+            }
+        }
+        bluetoothBridge.onTextReceived = { [weak self] text in
+            Task { @MainActor [weak self] in
+                guard let self = self, self.autoSyncClipboard, !text.isEmpty, text != self.lastSyncedText else { return }
+                self.lastSyncedText = text
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+                self.lastMacPasteboardCount = NSPasteboard.general.changeCount
+                self.statusMessage = "🔵 Đã nhận Clipboard qua Bluetooth"
+            }
+        }
+        bluetoothBridge.onImageReceived = { [weak self] imgData in
+            Task { @MainActor [weak self] in
+                guard let self = self, self.autoSyncClipboard, let nsImage = NSImage(data: imgData) else { return }
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                if let tiff = nsImage.tiffRepresentation,
+                   let rep = NSBitmapImageRep(data: tiff),
+                   let png = rep.representation(using: .png, properties: [:]) {
+                    pb.setData(png, forType: .png)
+                    pb.setData(tiff, forType: .tiff)
+                } else {
+                    pb.writeObjects([nsImage])
+                }
+                self.lastMacPasteboardCount = pb.changeCount
+                self.statusMessage = "🔵 Đã nhận ảnh Clipboard qua Bluetooth (⌘V để dán)"
+            }
+        }
+        bluetoothBridge.onFileReceived = { [weak self] url, name, size in
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                self.lastReceivedFileURL = url
+                let sizeText = ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+                self.lastReceivedSummary = "🔵 Đã nhận qua Bluetooth: \(name) (\(sizeText))"
+                self.statusMessage = self.lastReceivedSummary
+                self.postLocalNotification(title: "AirBridge (Bluetooth) — Đã nhận tệp", body: "\(name) (\(sizeText)) • Lưu tại Downloads/AirBridge")
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            }
+        }
+    }
+
+    /// Probes default gateway / Android Hotspot IPs when LAN broadcast isn't available
+    /// (e.g., Mac joined Android Personal Hotspot or Bluetooth PAN without a router).
+    private func probeHotspotDirectIfDisconnected() async {
+        guard !isConnected else { return }
+        var candidates: [String] = []
+        if let gw = Self.detectDefaultGatewayIPv4(), !gw.isEmpty {
+            candidates.append(gw)
+        }
+        for common in ["192.168.43.1", "192.168.199.1", "192.168.199.2", "172.20.10.1"] {
+            if !candidates.contains(common) {
+                candidates.append(common)
+            }
+        }
+        let probePort = gboardPort > 0 ? gboardPort : 8080
+        for ip in candidates {
+            guard !isConnected else { return }
+            guard let url = URL(string: "http://\(ip):\(probePort)/api/status") else { continue }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 1.5
+            applyAuthHeader(to: &req)
+            if let (_, resp) = try? await apiSession.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200...299).contains(http.statusCode) {
+                host = ip
+                port = probePort
+                gboardPort = probePort
+                await connect()
+                return
+            }
+        }
+        // If neither LAN nor Hotspot Direct is reachable, fall back to Bluetooth RFCOMM
+        if !isConnected && !isBluetoothConnected {
+            bluetoothBridge.connectToPairedAndroid(preferredName: deviceName)
+        }
+    }
+
+    private static func detectDefaultGatewayIPv4() -> String? {
+        let proc = Process()
+        let pipe = Pipe()
+        proc.executableURL = URL(fileURLWithPath: "/sbin/route")
+        proc.arguments = ["-n", "get", "default"]
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            if let out = String(data: data, encoding: .utf8) {
+                for line in out.components(separatedBy: "\n") {
+                    let trimmed = line.trimmingCharacters(in: .whitespaces)
+                    if trimmed.hasPrefix("gateway:") {
+                        return trimmed.replacingOccurrences(of: "gateway:", with: "").trimmingCharacters(in: .whitespaces)
+                    }
+                }
+            }
+        } catch {}
+        return nil
+    }
+
     private func startPolling() {
         pollTimer?.invalidate()
         // Ultra-low-battery: poll status only every 30s (clipboard is pushed via SSE /events!)
@@ -521,15 +639,26 @@ final class AirBridgeMacClient: ObservableObject {
                 if self.isConnected {
                     await self.refreshStatus(silent: true)
                     self.ensureGboardSseRunning()
+                    if self.isBluetoothConnected {
+                        self.bluetoothBridge.disconnect()
+                    }
+                } else {
+                    await self.probeHotspotDirectIfDisconnected()
                 }
             }
+        }
+        // Trigger one initial Hotspot/Bluetooth fallback check shortly after launch if LAN didn't connect
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard let self, !self.isConnected else { return }
+            await self.probeHotspotDirectIfDisconnected()
         }
 
         clipTimer?.invalidate()
         // Local-only pasteboard check (0 network requests unless user actually presses ⌘C on Mac!)
         clipTimer = Timer.scheduledTimer(withTimeInterval: 0.7, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, (self.isConnected || (self.gboardSyncEnabled && !self.host.isEmpty)) else { return }
+                guard let self, (self.isConnected || self.isBluetoothConnected || (self.gboardSyncEnabled && !self.host.isEmpty)) else { return }
                 await self.syncClipboardTick()
             }
         }
@@ -841,10 +970,33 @@ final class AirBridgeMacClient: ObservableObject {
     }
 
     func uploadFiles(_ urls: [URL], targetDir: String = "Download/AirBridge") async {
-        guard !urls.isEmpty, isConnected else { return }
+        guard !urls.isEmpty, (isConnected || isBluetoothConnected) else { return }
         isUploading = true
         uploadProgress = 0
         defer { isUploading = false }
+
+        if !isConnected && isBluetoothConnected {
+            var okCount = 0
+            for (index, fileURL) in urls.enumerated() {
+                let scoped = fileURL.startAccessingSecurityScopedResource()
+                defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
+                let name = fileURL.lastPathComponent
+                uploadStatus = "🔵 Đang gửi qua Bluetooth (\(index + 1)/\(urls.count)): \(name)"
+                let sent = await Task.detached(priority: .userInitiated) { [bluetoothBridge] in
+                    bluetoothBridge.sendFile(url: fileURL) { pct in
+                        Task { @MainActor [weak self] in
+                            self?.uploadProgress = (Double(index) + pct) / Double(urls.count)
+                        }
+                    }
+                }.value
+                if sent { okCount += 1 }
+            }
+            uploadStatus = okCount == urls.count
+                ? "🔵 Đã gửi xong \(okCount) tệp qua Bluetooth"
+                : "🔵 Đã gửi \(okCount)/\(urls.count) tệp qua Bluetooth"
+            statusMessage = uploadStatus
+            return
+        }
 
         for (index, fileURL) in urls.enumerated() {
             let scoped = fileURL.startAccessingSecurityScopedResource()
@@ -1050,14 +1202,28 @@ final class AirBridgeMacClient: ObservableObject {
     func pushClipboardToPhone(_ text: String) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        // 1. Prefer Gboard Web Clipboard (direct IME clipboard write — zero notification tap!)
-        let gboardOk = await pushToGboardClipboard(trimmed)
-        if gboardOk {
-            lastSyncedText = trimmed
-            statusMessage = "Đã đẩy thẳng Clipboard vào Gboard"
-            return true
+        // 1. Prefer Gboard Web Clipboard over LAN/Hotspot (direct IME clipboard write)
+        if isConnected {
+            let gboardOk = await pushToGboardClipboard(trimmed)
+            if gboardOk {
+                lastSyncedText = trimmed
+                statusMessage = "Đã đẩy thẳng Clipboard vào Gboard"
+                return true
+            }
         }
-        // 2. Fallback to AirBridge Android server
+        // 2. Bluetooth RFCOMM fallback when LAN/Hotspot is unavailable
+        if isBluetoothConnected {
+            let btOk = await Task.detached(priority: .userInitiated) { [bluetoothBridge] in
+                bluetoothBridge.sendText(trimmed)
+            }.value
+            if btOk {
+                lastSyncedText = trimmed
+                statusMessage = "🔵 Đã đẩy Clipboard qua Bluetooth"
+                return true
+            }
+        }
+        // 3. Fallback to AirBridge Android server
+        guard isConnected else { return false }
         do {
             let payload = try JSONSerialization.data(withJSONObject: ["text": trimmed])
             _ = try await request(path: "/api/clipboard", method: "POST", body: payload)
@@ -1095,6 +1261,16 @@ final class AirBridgeMacClient: ObservableObject {
     @discardableResult
     func pushClipboardImageToPhone(_ pngData: Data) async -> Bool {
         guard !pngData.isEmpty else { return false }
+        if !isConnected && isBluetoothConnected {
+            let btOk = await Task.detached(priority: .userInitiated) { [bluetoothBridge] in
+                bluetoothBridge.sendImage(pngData)
+            }.value
+            if btOk {
+                statusMessage = "🔵 Đã đẩy ảnh Clipboard qua Bluetooth"
+                return true
+            }
+            return false
+        }
         // 1. Push directly to forked Gboard Web Clipboard (direct IME image write)
         let gboardOk = await pushImageToGboardClipboard(pngData)
         // 2. Also push to AirBridge Android server so the MediaStore + tap-to-copy

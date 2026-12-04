@@ -22,9 +22,11 @@ swiftc \
   -framework CryptoKit \
   -framework Security \
   -framework CoreImage \
+  -framework IOBluetooth \
   -framework UniformTypeIdentifiers \
   -o "$MACOS_DIR/AirBridge" \
   "$SCRIPT_DIR/Sources/AirBridgeClient.swift" \
+  "$SCRIPT_DIR/Sources/BluetoothBridgeManager.swift" \
   "$SCRIPT_DIR/Sources/MacFileReceiver.swift" \
   "$SCRIPT_DIR/Sources/MediaPreviewSheet.swift" \
   "$SCRIPT_DIR/Sources/QrPairingSheet.swift" \
@@ -66,6 +68,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
     </dict>
     <key>NSLocalNetworkUsageDescription</key>
     <string>AirBridge sử dụng mạng Wi-Fi nội bộ để tìm và kết nối trực tiếp với điện thoại Android.</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>AirBridge sử dụng Bluetooth để đồng bộ Clipboard và gửi tệp với điện thoại Android khi không có Wi-Fi/LAN.</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_airdrop._tcp</string>
