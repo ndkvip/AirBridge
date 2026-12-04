@@ -19,7 +19,8 @@ final class BluetoothBridgeManager: NSObject, IOBluetoothRFCOMMChannelDelegate {
     private var activeDevice: IOBluetoothDevice?
     private var isConnecting = false
     private var rxBuffer = Data()
-    private let ioQueue = DispatchQueue(label: "com.airbridge.mac.bluetooth", qos: .userInitiated)
+    private let ioQueue = DispatchQueue(label: "com.airbridge.mac.bluetooth", qos: .utility)
+    private static let lastBtAddressKey = "airbridge_bt_last_address"
 
     // Streaming file receive state (so large Bluetooth files don't sit in RAM)
     private var receivingFileHandle: FileHandle?
@@ -41,8 +42,10 @@ final class BluetoothBridgeManager: NSObject, IOBluetoothRFCOMMChannelDelegate {
     var onImageReceived: ((Data) -> Void)?
     var onFileReceived: ((URL, String, Int64) -> Void)?
 
-    /// Attempts to connect to any paired Bluetooth device exposing the AirBridge RFCOMM service UUID.
-    func connectToPairedAndroid(preferredName: String? = nil) {
+    /// Attempts to connect to a paired Bluetooth device exposing the AirBridge RFCOMM service UUID.
+    /// When `scanAllPaired` is false (auto background fallback), prioritizes the last known device
+    /// to avoid waking Bluetooth radios on unrelated paired devices.
+    func connectToPairedAndroid(preferredName: String? = nil, scanAllPaired: Bool = false) {
         ioQueue.async { [weak self] in
             guard let self = self else { return }
             if self.isConnected || self.isConnecting { return }
@@ -51,8 +54,17 @@ final class BluetoothBridgeManager: NSObject, IOBluetoothRFCOMMChannelDelegate {
             }
             self.isConnecting = true
 
-            // Sort: preferred device name match first, then connected devices, then others
+            let savedAddress = UserDefaults.standard.string(forKey: Self.lastBtAddressKey) ?? ""
+
+            // Sort: last known address first, then preferred device name, then currently connected
             let sorted = paired.sorted { a, b in
+                let aAddr = a.addressString ?? ""
+                let bAddr = b.addressString ?? ""
+                if !savedAddress.isEmpty {
+                    let aSaved = aAddr.caseInsensitiveCompare(savedAddress) == .orderedSame
+                    let bSaved = bAddr.caseInsensitiveCompare(savedAddress) == .orderedSame
+                    if aSaved != bSaved { return aSaved }
+                }
                 let aName = a.name ?? ""
                 let bName = b.name ?? ""
                 if let pref = preferredName, !pref.isEmpty {
@@ -64,8 +76,18 @@ final class BluetoothBridgeManager: NSObject, IOBluetoothRFCOMMChannelDelegate {
                 return false
             }
 
+            // Battery optimization: if we already know the paired phone's BT address and this is a
+            // background auto-probe, only query that single device instead of waking every paired device.
+            let candidates: [IOBluetoothDevice]
+            if !scanAllPaired && !savedAddress.isEmpty,
+               let known = sorted.first(where: { ($0.addressString ?? "").caseInsensitiveCompare(savedAddress) == .orderedSame }) {
+                candidates = [known]
+            } else {
+                candidates = sorted
+            }
+
             let targetUUID = IOBluetoothSDPUUID(uuidString: Self.serviceUUIDString)
-            for device in sorted {
+            for device in candidates {
                 // Skip obvious audio-only peripherals if we can check CoD (major class 2 = Phone)
                 let majorClass = (device.classOfDevice >> 8) & 0x1F
                 if majorClass != 2 && majorClass != 0 && majorClass != 1 {
@@ -88,6 +110,9 @@ final class BluetoothBridgeManager: NSObject, IOBluetoothRFCOMMChannelDelegate {
                 if openRes == kIOReturnSuccess, let ch = channel {
                     self.activeDevice = device
                     self.activeChannel = ch
+                    if let addr = device.addressString, !addr.isEmpty {
+                        UserDefaults.standard.set(addr, forKey: Self.lastBtAddressKey)
+                    }
                     self.rxBuffer.removeAll(keepingCapacity: false)
                     self.isConnecting = false
                     let devName = device.name ?? "Android"

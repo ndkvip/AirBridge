@@ -24,7 +24,7 @@ struct AirBridgeMacApp: App {
                     .font(.caption.bold())
                 if !client.isConnected && !client.isBluetoothConnected {
                     Button("Kết nối qua Bluetooth ngay") {
-                        client.bluetoothBridge.connectToPairedAndroid(preferredName: client.deviceName)
+                        client.connectBluetoothNow()
                     }
                 }
                 if client.gboardSyncEnabled {

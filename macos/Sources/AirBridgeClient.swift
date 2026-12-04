@@ -198,6 +198,9 @@ final class AirBridgeMacClient: ObservableObject {
     private var isPushingClipboard: Bool = false
     private var udpSocketFd: Int32 = -1
     private var udpReadSource: DispatchSourceRead?
+    private var isDisplayAsleep: Bool = false
+    private var lastBtAttemptAt: Date = .distantPast
+    private var btBackoffSeconds: TimeInterval = 30.0
 
     private let tlsDelegate = PinnedTlsSessionDelegate()
 
@@ -236,6 +239,7 @@ final class AirBridgeMacClient: ObservableObject {
         startUdpDiscoveryListener()
         startMacReceiver()
         setupBluetoothBridge()
+        setupPowerObservers()
         startPolling()
         if !host.isEmpty && !pin.isEmpty {
             Task { await connect() }
@@ -569,25 +573,52 @@ final class AirBridgeMacClient: ObservableObject {
         }
     }
 
-    /// Probes default gateway / Android Hotspot IPs when LAN broadcast isn't available
-    /// (e.g., Mac joined Android Personal Hotspot or Bluetooth PAN without a router).
-    private func probeHotspotDirectIfDisconnected() async {
-        guard !isConnected else { return }
-        var candidates: [String] = []
-        if let gw = Self.detectDefaultGatewayIPv4(), !gw.isEmpty {
-            candidates.append(gw)
-        }
-        for common in ["192.168.43.1", "192.168.199.1", "192.168.199.2", "172.20.10.1"] {
-            if !candidates.contains(common) {
-                candidates.append(common)
+    private func setupPowerObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isDisplayAsleep = true
             }
         }
+        nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isDisplayAsleep = false
+                self.btBackoffSeconds = 30.0
+                if !self.isConnected {
+                    await self.probeHotspotDirectIfDisconnected()
+                }
+            }
+        }
+        nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isDisplayAsleep = false
+                self.btBackoffSeconds = 30.0
+                if !self.isConnected {
+                    await self.probeHotspotDirectIfDisconnected()
+                }
+            }
+        }
+    }
+
+    func connectBluetoothNow() {
+        btBackoffSeconds = 30.0
+        lastBtAttemptAt = Date()
+        bluetoothBridge.connectToPairedAndroid(preferredName: deviceName, scanAllPaired: true)
+    }
+
+    /// Probes Hotspot/Tethering gateways matching the Mac's active local IPv4 subnets
+    /// (zero subprocess spawning), and falls back to Bluetooth RFCOMM with exponential backoff.
+    private func probeHotspotDirectIfDisconnected() async {
+        guard !isConnected, !isDisplayAsleep else { return }
+        let candidates = Self.detectHotspotGatewayCandidates()
         let probePort = gboardPort > 0 ? gboardPort : 8080
         for ip in candidates {
-            guard !isConnected else { return }
+            guard !isConnected, !isDisplayAsleep else { return }
             guard let url = URL(string: "http://\(ip):\(probePort)/api/status") else { continue }
             var req = URLRequest(url: url)
-            req.timeoutInterval = 1.5
+            req.timeoutInterval = 1.2
             applyAuthHeader(to: &req)
             if let (_, resp) = try? await apiSession.data(for: req),
                let http = resp as? HTTPURLResponse,
@@ -595,45 +626,70 @@ final class AirBridgeMacClient: ObservableObject {
                 host = ip
                 port = probePort
                 gboardPort = probePort
+                btBackoffSeconds = 30.0
                 await connect()
                 return
             }
         }
         // If neither LAN nor Hotspot Direct is reachable, fall back to Bluetooth RFCOMM
+        // using exponential backoff (30s -> 60s -> 120s -> 300s) so we don't wake BT radios repeatedly.
         if !isConnected && !isBluetoothConnected {
-            bluetoothBridge.connectToPairedAndroid(preferredName: deviceName)
+            let now = Date()
+            if now.timeIntervalSince(lastBtAttemptAt) >= btBackoffSeconds {
+                lastBtAttemptAt = now
+                btBackoffSeconds = min(300.0, btBackoffSeconds * 2.0)
+                bluetoothBridge.connectToPairedAndroid(preferredName: deviceName, scanAllPaired: false)
+            }
         }
     }
 
-    private static func detectDefaultGatewayIPv4() -> String? {
-        let proc = Process()
-        let pipe = Pipe()
-        proc.executableURL = URL(fileURLWithPath: "/sbin/route")
-        proc.arguments = ["-n", "get", "default"]
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
-        do {
-            try proc.run()
-            proc.waitUntilExit()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            if let out = String(data: data, encoding: .utf8) {
-                for line in out.components(separatedBy: "\n") {
-                    let trimmed = line.trimmingCharacters(in: .whitespaces)
-                    if trimmed.hasPrefix("gateway:") {
-                        return trimmed.replacingOccurrences(of: "gateway:", with: "").trimmingCharacters(in: .whitespaces)
+    /// Inspects active IPv4 interfaces in-process via getifaddrs() — zero subprocesses,
+    /// only returns `.1` (and `.2` for Android 192.168.199.x) for active private/hotspot subnets.
+    private static func detectHotspotGatewayCandidates() -> [String] {
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return [] }
+        defer { freeifaddrs(ifaddrPtr) }
+
+        var results: [String] = []
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            let flags = Int32(current.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0
+            let isLoopback = (flags & IFF_LOOPBACK) != 0
+            if isUp && !isLoopback,
+               let addr = current.pointee.ifa_addr,
+               addr.pointee.sa_family == UInt8(AF_INET) {
+                var sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                if inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                    let ip = String(cString: buf)
+                    let parts = ip.split(separator: ".")
+                    if parts.count == 4 {
+                        let prefix = "\(parts[0]).\(parts[1]).\(parts[2])"
+                        let gw = "\(prefix).1"
+                        // Prioritize known Android/iOS Hotspot & BT-PAN subnets
+                        if prefix == "192.168.43" || prefix == "192.168.199" || prefix == "172.20.10" || prefix.hasPrefix("192.168.") {
+                            if gw != ip && !results.contains(gw) {
+                                results.append(gw)
+                            }
+                            if prefix == "192.168.199" && ip != "192.168.199.2" && !results.contains("192.168.199.2") {
+                                results.append("192.168.199.2")
+                            }
+                        }
                     }
                 }
             }
-        } catch {}
-        return nil
+            cursor = current.pointee.ifa_next
+        }
+        return results
     }
 
     private func startPolling() {
         pollTimer?.invalidate()
-        // Ultra-low-battery: poll status only every 30s (clipboard is pushed via SSE /events!)
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
+        // Ultra-low-battery: poll status only every 30s with 6s tolerance for macOS timer coalescing
+        let pTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, !self.isDisplayAsleep else { return }
                 let cutoff = Date().addingTimeInterval(-60)
                 self.discoveredPhones.removeAll { $0.lastSeen < cutoff }
                 if self.isConnected {
@@ -647,6 +703,9 @@ final class AirBridgeMacClient: ObservableObject {
                 }
             }
         }
+        pTimer.tolerance = 6.0
+        pollTimer = pTimer
+
         // Trigger one initial Hotspot/Bluetooth fallback check shortly after launch if LAN didn't connect
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 4_000_000_000)
@@ -656,12 +715,16 @@ final class AirBridgeMacClient: ObservableObject {
 
         clipTimer?.invalidate()
         // Local-only pasteboard check (0 network requests unless user actually presses ⌘C on Mac!)
-        clipTimer = Timer.scheduledTimer(withTimeInterval: 0.7, repeats: true) { [weak self] _ in
+        // 1.0s interval + 0.5s tolerance lets macOS coalesce CPU wakeups for minimal idle energy impact.
+        let cTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, (self.isConnected || self.isBluetoothConnected || (self.gboardSyncEnabled && !self.host.isEmpty)) else { return }
+                guard let self, !self.isDisplayAsleep,
+                      (self.isConnected || self.isBluetoothConnected || (self.gboardSyncEnabled && !self.host.isEmpty)) else { return }
                 await self.syncClipboardTick()
             }
         }
+        cTimer.tolerance = 0.5
+        clipTimer = cTimer
     }
 
     private func ensureGboardSseRunning() {

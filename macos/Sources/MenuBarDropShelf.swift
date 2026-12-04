@@ -91,27 +91,43 @@ final class MenuBarDropShelfController {
             }
             return event
         }
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.14, repeats: true) { [weak self] _ in
+        // Battery optimization: no continuous idle timer — pollTimer is started only while
+        // the user is actively dragging, and invalidated as soon as the mouse button is released.
+    }
+
+    private func ensureDragPollTimerRunning() {
+        guard pollTimer == nil else { return }
+        let t = Timer.scheduledTimer(withTimeInterval: 0.14, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.pollDragState()
             }
         }
+        t.tolerance = 0.05
+        pollTimer = t
+    }
+
+    private func stopDragPollTimer() {
+        pollTimer?.invalidate()
+        pollTimer = nil
     }
 
     private func handleMouseEvent(_ type: NSEvent.EventType) {
         if type == .leftMouseUp {
+            stopDragPollTimer()
             if isDragSessionActive && !state.isSending && state.finishedMessage == nil {
                 isDragSessionActive = false
                 hideShelf()
             }
             return
         }
+        ensureDragPollTimerRunning()
         pollDragState()
     }
 
     private func pollDragState() {
         let mouseDown = (NSEvent.pressedMouseButtons & 1) != 0
         if !mouseDown {
+            stopDragPollTimer()
             if isDragSessionActive {
                 isDragSessionActive = false
                 if !state.isSending && state.finishedMessage == nil {
