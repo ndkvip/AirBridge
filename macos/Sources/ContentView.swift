@@ -7,6 +7,7 @@ enum MacTab: String, CaseIterable, Identifiable {
     case drop = "Gửi / Nhận"
     case files = "Ảnh & Tệp"
     case clipboard = "Clipboard 2 chiều"
+    case youtube = "Nhạc YouTube"
 
     var id: String { rawValue }
     var icon: String {
@@ -14,12 +15,14 @@ enum MacTab: String, CaseIterable, Identifiable {
         case .drop: return "arrow.up.arrow.down.circle.fill"
         case .files: return "photo.on.rectangle.angled"
         case .clipboard: return "doc.on.clipboard.fill"
+        case .youtube: return "play.rectangle.fill"
         }
     }
 }
 
 struct ContentView: View {
     @ObservedObject var client: AirBridgeMacClient
+    @ObservedObject var ytPlayer: YouTubePlayerStore
     @Environment(\.openWindow) private var openWindow
     @State private var selectedTab: MacTab = .drop
     @State private var clipDraft: String = ""
@@ -48,6 +51,7 @@ struct ContentView: View {
                     case .drop: dropTabView
                     case .files: filesTabView
                     case .clipboard: clipboardTabView
+                    case .youtube: YouTubeDashboardTabView(player: ytPlayer)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -99,6 +103,38 @@ struct ContentView: View {
                         }
                         .buttonStyle(.plain)
                     }
+                }
+            }
+            if ytPlayer.hasLoadedOnce {
+                Section("Đang phát YouTube") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(ytPlayer.currentTitle)
+                            .font(.caption.bold())
+                            .lineLimit(2)
+                        HStack(spacing: 8) {
+                            Button { ytPlayer.previousTrack() } label: {
+                                Image(systemName: "backward.fill")
+                            }
+                            .buttonStyle(.borderless)
+                            Button { ytPlayer.togglePlayPause() } label: {
+                                Image(systemName: ytPlayer.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                                    .font(.title3)
+                            }
+                            .buttonStyle(.borderless)
+                            Button { ytPlayer.nextTrack() } label: {
+                                Image(systemName: "forward.fill")
+                            }
+                            .buttonStyle(.borderless)
+                            Spacer()
+                            Button("Mở") {
+                                selectedTab = .youtube
+                            }
+                            .font(.caption2)
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                    .padding(.vertical, 2)
                 }
             }
         }

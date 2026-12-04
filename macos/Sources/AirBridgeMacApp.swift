@@ -4,6 +4,7 @@ import AppKit
 @main
 struct AirBridgeMacApp: App {
     @StateObject private var client: AirBridgeMacClient
+    @StateObject private var ytPlayer = YouTubePlayerStore()
     private let dropShelf: MenuBarDropShelfController
     @Environment(\.openWindow) private var openWindow
 
@@ -27,6 +28,18 @@ struct AirBridgeMacApp: App {
                 Divider()
 
                 Toggle("Tự động đồng bộ Clipboard", isOn: $client.autoSyncClipboard)
+
+                if ytPlayer.hasLoadedOnce {
+                    Divider()
+                    Text("🎵 \(ytPlayer.currentTitle)")
+                        .font(.caption.bold())
+                        .lineLimit(1)
+                    HStack(spacing: 10) {
+                        Button("⏮ Trước") { ytPlayer.previousTrack() }
+                        Button(ytPlayer.isPlaying ? "⏸ Tạm dừng" : "▶️ Phát") { ytPlayer.togglePlayPause() }
+                        Button("⏭ Tiếp") { ytPlayer.nextTrack() }
+                    }
+                }
 
                 Divider()
 
@@ -60,7 +73,7 @@ struct AirBridgeMacApp: App {
         }
 
         Window("AirBridge", id: "main-window") {
-            ContentView(client: client)
+            ContentView(client: client, ytPlayer: ytPlayer)
         }
         .windowStyle(.titleBar)
 

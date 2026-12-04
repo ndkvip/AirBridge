@@ -28,6 +28,7 @@ swiftc \
   "$SCRIPT_DIR/Sources/MacFileReceiver.swift" \
   "$SCRIPT_DIR/Sources/MediaPreviewSheet.swift" \
   "$SCRIPT_DIR/Sources/QrPairingSheet.swift" \
+  "$SCRIPT_DIR/Sources/YouTubePlayerView.swift" \
   "$SCRIPT_DIR/Sources/ContentView.swift" \
   "$SCRIPT_DIR/Sources/MenuBarDropShelf.swift" \
   "$SCRIPT_DIR/Sources/AirBridgeMacApp.swift"
